@@ -47,6 +47,16 @@ After repacking the copied ASAR, the script:
 
 The installed WindowsApps package is not modified.
 
+## Verified Build
+
+This workaround was verified against:
+
+- `OpenAI.Codex_26.506.2212.0_x64__2p2nqsd0c76g0`
+- Package version `26.506.2212.0`
+- `Codex.exe` product version `26.506.21252`
+
+The patch may need to be updated if a later package changes the minified loader shape or the embedded ASAR integrity layout.
+
 ## Scope
 
 This workaround is intentionally limited to custom pets and avatars discovery. It does not change:
@@ -58,4 +68,3 @@ This workaround is intentionally limited to custom pets and avatars discovery. I
 - Skills.
 - Agents.
 - File browsing helpers.
-

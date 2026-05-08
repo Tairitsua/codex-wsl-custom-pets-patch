@@ -32,6 +32,16 @@ The installed WindowsApps package is not modified.
 - Node.js/npm with `npx` available on `PATH`.
 - Internet access the first time `npx --yes @electron/asar` downloads the ASAR tool.
 
+## Validated Version
+
+This patch was verified against:
+
+- Package: `OpenAI.Codex_26.506.2212.0_x64__2p2nqsd0c76g0`
+- Package version: `26.506.2212.0`
+- `Codex.exe` product version: `26.506.21252`
+
+The patch is tied to the bundled JavaScript shape and should be re-run after package updates.
+
 ## Usage
 
 Patch the installed app into `%LOCALAPPDATA%\CodexWslCustomPetsPatch`:
@@ -93,4 +103,3 @@ This only removes the patched copy created by this project.
 - Re-run the script after Codex Desktop updates, because the installed package path and bundle contents may change.
 - The byte-level pattern is intentionally strict. If the upstream bundle changes, the script fails instead of patching the wrong code.
 - The patch is scoped to custom pet/avatar discovery. It does not change global `CODEX_HOME`, app-server launch behavior, terminal command execution, workspace paths, skills, agents, or file browsing helpers.
-
