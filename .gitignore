@@ -1,0 +1,22 @@
+# PowerShell and local logs
+*.log
+*.tmp
+*.bak
+
+# Node/npm
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Local generated patch output
+CodexWslCustomPetsPatch/
+asar/
+app/
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+

@@ -1,0 +1,96 @@
+# Codex WSL Custom Pets Patch
+
+A temporary workaround for Codex Desktop custom pets when the app-server is configured to run through WSL on Windows.
+
+In affected builds, custom pet discovery can construct a mixed Windows/POSIX path such as:
+
+```text
+C:\Users\<USER>\.codex/pets
+```
+
+When the app-server is running in WSL, that path is not discoverable from Linux. This patch normalizes the custom pets and avatars discovery base path to the WSL mount form before those paths are joined:
+
+```text
+/mnt/c/Users/<USER>/.codex/pets
+```
+
+## What This Does
+
+- Copies the installed Codex Desktop app into a writable local patch directory.
+- Extracts the copied `app.asar`.
+- Applies a narrow byte-level patch to custom pet/avatar discovery.
+- Re-packs the copied `app.asar`.
+- Updates the copied `Codex.exe` ASAR integrity hash.
+- Optionally launches the patched copy directly.
+
+The installed WindowsApps package is not modified.
+
+## Requirements
+
+- Windows with the Codex Desktop MSIX package installed.
+- PowerShell.
+- Node.js/npm with `npx` available on `PATH`.
+- Internet access the first time `npx --yes @electron/asar` downloads the ASAR tool.
+
+## Usage
+
+Patch the installed app into `%LOCALAPPDATA%\CodexWslCustomPetsPatch`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\patch-codex-wsl-custom-pets.ps1
+```
+
+Patch and launch the copied app:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\patch-codex-wsl-custom-pets.ps1 -Launch
+```
+
+Patch, stop existing Codex Desktop processes, and launch the copied app:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\patch-codex-wsl-custom-pets.ps1 -Launch -StopExistingCodex
+```
+
+By default, the patched copy is written under:
+
+```text
+%LOCALAPPDATA%\CodexWslCustomPetsPatch\<PackageFullName>\app
+```
+
+## Verify
+
+1. Place a valid custom pet at:
+
+   ```text
+   C:\Users\<USER>\.codex\pets\<pet-id>\pet.json
+   ```
+
+2. Launch the patched app.
+3. Configure Codex Desktop to use the WSL app-server mode.
+4. Open `Settings -> Appearance -> Pets`.
+5. Click `Refresh`.
+
+The custom pet should appear. In WSL path context, discovery should no longer stay at the mixed path form:
+
+```text
+C:\Users\<USER>\.codex/pets
+```
+
+## Restore
+
+Close the patched app and remove the copied patch directory:
+
+```powershell
+Remove-Item "$env:LOCALAPPDATA\CodexWslCustomPetsPatch" -Recurse -Force
+```
+
+This only removes the patched copy created by this project.
+
+## Limitations
+
+- This is a temporary workaround for affected Codex Desktop builds.
+- Re-run the script after Codex Desktop updates, because the installed package path and bundle contents may change.
+- The byte-level pattern is intentionally strict. If the upstream bundle changes, the script fails instead of patching the wrong code.
+- The patch is scoped to custom pet/avatar discovery. It does not change global `CODEX_HOME`, app-server launch behavior, terminal command execution, workspace paths, skills, agents, or file browsing helpers.
+
