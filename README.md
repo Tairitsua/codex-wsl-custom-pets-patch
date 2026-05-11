@@ -21,6 +21,7 @@ When the app-server is running in WSL, that path is not discoverable from Linux.
 - Applies a narrow byte-level patch to custom pet/avatar discovery.
 - Re-packs the copied `app.asar`.
 - Updates the copied `Codex.exe` ASAR integrity hash.
+- Creates a `Codex Patched.lnk` shortcut in the current directory.
 - Optionally launches the patched copy directly.
 
 The installed WindowsApps package is not modified.
@@ -44,28 +45,42 @@ The patch is tied to the bundled JavaScript shape and should be re-run after pac
 
 ## Usage
 
-Patch the installed app into `%LOCALAPPDATA%\CodexWslCustomPetsPatch`:
+Patch the installed app into `%LOCALAPPDATA%\CodexWslCustomPetsPatch` and create `Codex Patched.lnk` in the current directory:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\patch-codex-wsl-custom-pets.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\patch-codex-wsl-custom-pets.ps1 -StopExistingCodex
 ```
 
 Patch and launch the copied app:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\patch-codex-wsl-custom-pets.ps1 -Launch
+powershell -ExecutionPolicy Bypass -File .\scripts\patch-codex-wsl-custom-pets.ps1 -StopExistingCodex -Launch
 ```
 
-Patch, stop existing Codex Desktop processes, and launch the copied app:
+Create the shortcut somewhere else:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\patch-codex-wsl-custom-pets.ps1 -Launch -StopExistingCodex
+powershell -ExecutionPolicy Bypass -File .\scripts\patch-codex-wsl-custom-pets.ps1 -ShortcutPath "$env:USERPROFILE\Desktop\Codex Patched.lnk"
 ```
+
+Remove the copied patched app and generated shortcut:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\patch-codex-wsl-custom-pets.ps1 -Restore -StopExistingCodex
+```
+
+If you used a custom `-ShortcutPath`, pass the same path with `-Restore`.
 
 By default, the patched copy is written under:
 
 ```text
 %LOCALAPPDATA%\CodexWslCustomPetsPatch\<PackageFullName>\app
+```
+
+The default shortcut is:
+
+```text
+.\Codex Patched.lnk
 ```
 
 ## Verify
@@ -76,7 +91,7 @@ By default, the patched copy is written under:
    C:\Users\<USER>\.codex\pets\<pet-id>\pet.json
    ```
 
-2. Launch the patched app.
+2. Launch the patched copy using `Codex Patched.lnk`.
 3. Configure Codex Desktop to use the WSL app-server mode.
 4. Open `Settings -> Appearance -> Pets`.
 5. Click `Refresh`.
@@ -89,13 +104,13 @@ C:\Users\<USER>\.codex/pets
 
 ## Restore
 
-Close the patched app and remove the copied patch directory:
+Close the patched app and run:
 
 ```powershell
-Remove-Item "$env:LOCALAPPDATA\CodexWslCustomPetsPatch" -Recurse -Force
+powershell -ExecutionPolicy Bypass -File .\scripts\patch-codex-wsl-custom-pets.ps1 -Restore -StopExistingCodex
 ```
 
-This only removes the patched copy created by this project.
+This removes the patched copy and the default generated shortcut. The installed WindowsApps package is not modified by this project.
 
 ## Limitations
 

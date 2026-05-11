@@ -45,7 +45,7 @@ After repacking the copied ASAR, the script:
 3. Replaces it with the new hash.
 4. Verifies the copied executable now matches the copied ASAR.
 
-The installed WindowsApps package is not modified.
+The installed WindowsApps package is not modified. The script creates a shortcut to the patched copy so the user can launch it directly.
 
 ## Verified Build
 

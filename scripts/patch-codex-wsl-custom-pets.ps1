@@ -1,8 +1,10 @@
 param(
     [switch]$Launch,
     [switch]$StopExistingCodex,
+    [switch]$Restore,
     [string]$PackageName = "OpenAI.Codex",
-    [string]$PatchRoot = (Join-Path $env:LOCALAPPDATA "CodexWslCustomPetsPatch")
+    [string]$PatchRoot = (Join-Path $env:LOCALAPPDATA "CodexWslCustomPetsPatch"),
+    [string]$ShortcutPath = (Join-Path (Get-Location).Path "Codex Patched.lnk")
 )
 
 $ErrorActionPreference = "Stop"
@@ -27,12 +29,31 @@ function Remove-DirectoryIfPresent([string]$Path, [string]$Root) {
     }
 }
 
+function Remove-ShortcutIfPresent([string]$Path) {
+    $fullPath = Get-FullPath $Path
+    if ([System.IO.Path]::GetExtension($fullPath) -ne ".lnk") {
+        throw "Refusing to remove non-shortcut path: $fullPath"
+    }
+    if (Test-Path -LiteralPath $fullPath) {
+        Remove-Item -LiteralPath $fullPath -Force
+    }
+}
+
 function Require-Command([string]$Name) {
     $command = Get-Command $Name -ErrorAction SilentlyContinue
     if ($null -eq $command) {
         throw "Required command not found: $Name"
     }
     return $command
+}
+
+function Invoke-Robocopy([string]$Source, [string]$Destination) {
+    Require-Command "robocopy" | Out-Null
+
+    & robocopy $Source $Destination /E /NFL /NDL /NJH /NJS /NP | Out-Host
+    if ($LASTEXITCODE -ge 8) {
+        throw "robocopy failed with exit code $LASTEXITCODE"
+    }
 }
 
 function Read-Exact([System.IO.Stream]$Stream, [byte[]]$Buffer, [int]$Count) {
@@ -90,14 +111,17 @@ function Get-EmbeddedAsarIntegrityHash([string]$ExePath) {
     return $matches[0].Groups[1].Value
 }
 
-function Stop-ExistingCodexProcesses([string]$PatchRoot) {
+function Stop-ExistingCodexProcesses([string]$InstallLocation, [string]$PatchRoot) {
+    $installRoot = Get-FullPath $InstallLocation
+    $patchRootFull = Get-FullPath $PatchRoot
+
     $targets = Get-CimInstance Win32_Process |
         Where-Object {
             $_.Name -eq "Codex.exe" -and
             $_.ExecutablePath -and
             (
-                $_.ExecutablePath -like "C:\Program Files\WindowsApps\OpenAI.Codex_*" -or
-                $_.ExecutablePath.StartsWith($PatchRoot, [System.StringComparison]::OrdinalIgnoreCase)
+                $_.ExecutablePath.StartsWith($installRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
+                $_.ExecutablePath.StartsWith($patchRootFull, [System.StringComparison]::OrdinalIgnoreCase)
             )
         }
 
@@ -175,14 +199,14 @@ function Update-AsarIntegrityHash([string]$ExePath, [string]$OldHash, [string]$N
     $bytes = [System.IO.File]::ReadAllBytes($ExePath)
     $offsets = Find-ByteSequenceOffsets $bytes $oldBytes
     if ($offsets.Count -eq 0) {
-        throw "Original ASAR integrity hash not found in copied Codex.exe: $old"
+        throw "Original ASAR integrity hash not found in patched Codex.exe: $old"
     }
 
     foreach ($offset in $offsets) {
         [Array]::Copy($newBytes, 0, $bytes, $offset, $newBytes.Length)
     }
     [System.IO.File]::WriteAllBytes($ExePath, $bytes)
-    Write-Host "Updated ASAR integrity hash in copied Codex.exe ($($offsets.Count) occurrence(s))."
+    Write-Host "Updated ASAR integrity hash in patched Codex.exe ($($offsets.Count) occurrence(s))."
 }
 
 function Test-JavaScriptSyntax([string]$Path) {
@@ -198,19 +222,52 @@ function Test-JavaScriptSyntax([string]$Path) {
     }
 }
 
-function Start-PatchedCodex([string]$PatchedApp) {
-    $exe = Join-Path $PatchedApp "Codex.exe"
+function Start-CodexApp([string]$AppPath) {
+    $exe = Join-Path $AppPath "Codex.exe"
     if (-not (Test-Path -LiteralPath $exe)) {
-        throw "Patched Codex.exe not found: $exe"
+        throw "Codex.exe not found: $exe"
     }
 
     Write-Host "Launching patched Codex..."
     $process = Start-Process `
         -FilePath $exe `
-        -WorkingDirectory $PatchedApp `
+        -WorkingDirectory $AppPath `
         -PassThru
 
     Write-Host "Patched Codex process id: $($process.Id)"
+}
+
+function New-CodexShortcut([string]$ShortcutPath, [string]$AppPath) {
+    $shortcutFullPath = Get-FullPath $ShortcutPath
+    if ([System.IO.Path]::GetExtension($shortcutFullPath) -ne ".lnk") {
+        throw "ShortcutPath must point to a .lnk file: $shortcutFullPath"
+    }
+
+    $exe = Join-Path $AppPath "Codex.exe"
+    if (-not (Test-Path -LiteralPath $exe)) {
+        throw "Codex.exe not found: $exe"
+    }
+
+    $shortcutParent = Split-Path -Parent $shortcutFullPath
+    if ($shortcutParent) {
+        New-Item -ItemType Directory -Path $shortcutParent -Force | Out-Null
+    }
+
+    $shellType = [type]::GetTypeFromProgID("WScript.Shell")
+    if ($null -eq $shellType) {
+        throw "WScript.Shell COM object is not available; cannot create shortcut."
+    }
+
+    $shell = [Activator]::CreateInstance($shellType)
+    $shortcut = $shell.CreateShortcut($shortcutFullPath)
+    $shortcut.TargetPath = $exe
+    $shortcut.WorkingDirectory = $AppPath
+    $shortcut.IconLocation = "$exe,0"
+    $shortcut.Description = "Launch patched Codex Desktop"
+    $shortcut.Save()
+
+    Write-Host "Created shortcut:"
+    Write-Host $shortcutFullPath
 }
 
 $package = Get-AppxPackage -Name $PackageName
@@ -223,27 +280,34 @@ if (-not (Test-Path -LiteralPath $sourceApp)) {
     throw "Codex app directory not found: $sourceApp"
 }
 
-Require-Command "npx" | Out-Null
-Require-Command "robocopy" | Out-Null
-
-$patchRootFullPath = Get-FullPath (Join-Path $PatchRoot $package.PackageFullName)
-$patchedApp = Join-Path $patchRootFullPath "app"
-$extractDir = Join-Path $patchRootFullPath "asar"
+$packagePatchRoot = Get-FullPath (Join-Path $PatchRoot $package.PackageFullName)
+$patchedApp = Join-Path $packagePatchRoot "app"
+$extractDir = Join-Path $packagePatchRoot "asar"
+$shortcutFullPath = Get-FullPath $ShortcutPath
 
 if ($StopExistingCodex) {
-    Stop-ExistingCodexProcesses $PatchRoot
+    Stop-ExistingCodexProcesses $package.InstallLocation $PatchRoot
 }
 
-New-Item -ItemType Directory -Path $patchRootFullPath -Force | Out-Null
-Remove-DirectoryIfPresent $patchedApp $patchRootFullPath
-Remove-DirectoryIfPresent $extractDir $patchRootFullPath
+if ($Restore) {
+    Remove-DirectoryIfPresent $packagePatchRoot $PatchRoot
+    Remove-ShortcutIfPresent $shortcutFullPath
+    Write-Host "Removed patched Codex copy:"
+    Write-Host $packagePatchRoot
+    Write-Host "Removed shortcut:"
+    Write-Host $shortcutFullPath
+    return
+}
+
+Require-Command "npx" | Out-Null
+
+New-Item -ItemType Directory -Path $packagePatchRoot -Force | Out-Null
+Remove-DirectoryIfPresent $patchedApp $packagePatchRoot
+Remove-DirectoryIfPresent $extractDir $packagePatchRoot
 New-Item -ItemType Directory -Path $patchedApp -Force | Out-Null
 
 Write-Host "Copying Codex app to patched directory..."
-& robocopy $sourceApp $patchedApp /E /NFL /NDL /NJH /NJS /NP | Out-Host
-if ($LASTEXITCODE -ge 8) {
-    throw "robocopy failed with exit code $LASTEXITCODE"
-}
+Invoke-Robocopy $sourceApp $patchedApp
 
 $asarPath = Join-Path $patchedApp "resources\app.asar"
 if (-not (Test-Path -LiteralPath $asarPath)) {
@@ -251,6 +315,10 @@ if (-not (Test-Path -LiteralPath $asarPath)) {
 }
 
 $copiedExe = Join-Path $patchedApp "Codex.exe"
+if (-not (Test-Path -LiteralPath $copiedExe)) {
+    throw "Codex.exe not found in patched copy: $copiedExe"
+}
+
 $originalAsarHash = Get-AsarHeaderIntegrityHash $asarPath
 $embeddedAsarHash = Get-EmbeddedAsarIntegrityHash $copiedExe
 if ($embeddedAsarHash -ne $originalAsarHash) {
@@ -260,6 +328,9 @@ if ($embeddedAsarHash -ne $originalAsarHash) {
 Write-Host "Extracting copied app.asar..."
 New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
 & npx --yes '@electron/asar' extract $asarPath $extractDir
+if ($LASTEXITCODE -ne 0) {
+    throw "ASAR extract failed with exit code $LASTEXITCODE"
+}
 
 $bundle = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter "workspace-root-drop-handler-*.js" |
     Select-Object -First 1
@@ -288,17 +359,23 @@ Copy-Item -LiteralPath $asarPath -Destination "$asarPath.bak" -Force
 
 Write-Host "Repacking copied app.asar..."
 & npx --yes '@electron/asar' pack $extractDir $asarPath
+if ($LASTEXITCODE -ne 0) {
+    throw "ASAR pack failed with exit code $LASTEXITCODE"
+}
+
 $patchedAsarHash = Get-AsarHeaderIntegrityHash $asarPath
 Update-AsarIntegrityHash $copiedExe $embeddedAsarHash $patchedAsarHash
 
 $updatedAsarHash = Get-EmbeddedAsarIntegrityHash $copiedExe
 if ($updatedAsarHash -ne $patchedAsarHash) {
-    throw "Copied Codex.exe ASAR integrity hash was not updated correctly."
+    throw "Patched Codex.exe ASAR integrity hash was not updated correctly."
 }
+
+New-CodexShortcut $shortcutFullPath $patchedApp
 
 Write-Host "Patched app directory:"
 Write-Host $patchedApp
 
 if ($Launch) {
-    Start-PatchedCodex $patchedApp
+    Start-CodexApp $patchedApp
 }
