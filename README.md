@@ -17,10 +17,8 @@ When the app-server is running in WSL, that path is not discoverable from Linux.
 ## What This Does
 
 - Copies the installed Codex Desktop app into a writable local patch directory.
-- Extracts the copied `app.asar`.
-- Applies a narrow byte-level patch to custom pet/avatar discovery.
-- Re-packs the copied `app.asar`.
-- Updates the copied `Codex.exe` ASAR integrity hash.
+- Applies a narrow byte-level patch to custom pet/avatar discovery directly inside the copied `app.asar`.
+- Updates the copied `Codex.exe` ASAR integrity hash when the current Codex build embeds one.
 - Creates a `Codex Patched.lnk` shortcut in the current directory.
 - Optionally launches the patched copy directly.
 
@@ -30,8 +28,7 @@ The installed WindowsApps package is not modified.
 
 - Windows with the Codex Desktop MSIX package installed.
 - PowerShell.
-- Node.js/npm with `npx` available on `PATH`.
-- Internet access the first time `npx --yes @electron/asar` downloads the ASAR tool.
+- Node.js available on `PATH`.
 
 ## Validated Version
 
@@ -41,6 +38,8 @@ This patch was verified against:
 - Package version: `26.506.2212.0`
 - `Codex.exe` product version: `26.506.21252`
 
+It also handles `OpenAI.Codex_26.527.3686.0_x64__2p2nqsd0c76g0`, where the copied `Codex.exe` does not contain the old embedded `app.asar` integrity hash.
+
 The patch is tied to the bundled JavaScript shape and should be re-run after package updates.
 
 ## Usage
@@ -49,6 +48,12 @@ Patch the installed app into `%LOCALAPPDATA%\CodexWslCustomPetsPatch` and create
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\patch-codex-wsl-custom-pets.ps1 -StopExistingCodex
+```
+
+The app copy uses `robocopy /MT:16` by default. You can tune the thread count:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\patch-codex-wsl-custom-pets.ps1 -StopExistingCodex -RobocopyThreads 32
 ```
 
 Patch and launch the copied app:
@@ -116,5 +121,5 @@ This removes the patched copy and the default generated shortcut. The installed 
 
 - This is a temporary workaround for affected Codex Desktop builds.
 - Re-run the script after Codex Desktop updates, because the installed package path and bundle contents may change.
-- The byte-level pattern is intentionally strict. If the upstream bundle changes, the script fails instead of patching the wrong code.
+- The byte-level patterns are intentionally strict. If the upstream bundle changes, the script fails instead of patching the wrong code.
 - The patch is scoped to custom pet/avatar discovery. It does not change global `CODEX_HOME`, app-server launch behavior, terminal command execution, workspace paths, skills, agents, or file browsing helpers.

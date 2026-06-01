@@ -4,13 +4,26 @@ param(
     [switch]$Restore,
     [string]$PackageName = "OpenAI.Codex",
     [string]$PatchRoot = (Join-Path $env:LOCALAPPDATA "CodexWslCustomPetsPatch"),
-    [string]$ShortcutPath = (Join-Path (Get-Location).Path "Codex Patched.lnk")
+    [string]$ShortcutPath = (Join-Path (Get-Location).Path "Codex Patched.lnk"),
+    [ValidateRange(1, 128)]
+    [int]$RobocopyThreads = 16
 )
 
 $ErrorActionPreference = "Stop"
 
 function Get-FullPath([string]$Path) {
     return [System.IO.Path]::GetFullPath($Path)
+}
+
+function Get-ExtendedLengthPath([string]$Path) {
+    $fullPath = Get-FullPath $Path
+    if ($fullPath.StartsWith("\\?\", [System.StringComparison]::Ordinal)) {
+        return $fullPath
+    }
+    if ($fullPath.StartsWith("\\", [System.StringComparison]::Ordinal)) {
+        return "\\?\UNC\" + $fullPath.Substring(2)
+    }
+    return "\\?\$fullPath"
 }
 
 function Assert-UnderDirectory([string]$Path, [string]$Root) {
@@ -24,8 +37,58 @@ function Assert-UnderDirectory([string]$Path, [string]$Root) {
 
 function Remove-DirectoryIfPresent([string]$Path, [string]$Root) {
     Assert-UnderDirectory $Path $Root
-    if (Test-Path -LiteralPath $Path) {
-        Remove-Item -LiteralPath $Path -Recurse -Force
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return
+    }
+
+    $longPath = Get-ExtendedLengthPath $Path
+    $lastError = $null
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            if (-not [System.IO.Directory]::Exists($longPath)) {
+                return
+            }
+            [System.IO.Directory]::Delete($longPath, $true)
+            if (-not [System.IO.Directory]::Exists($longPath)) {
+                return
+            }
+        } catch {
+            $lastError = $_
+            Start-Sleep -Milliseconds (250 * $attempt)
+        }
+    }
+
+    Require-Command "robocopy" | Out-Null
+
+    $emptyDir = Join-Path $Root ("empty-delete-" + [System.Guid]::NewGuid().ToString("N"))
+    Assert-UnderDirectory $emptyDir $Root
+    New-Item -ItemType Directory -Path $emptyDir -Force | Out-Null
+    try {
+        & robocopy $emptyDir $Path /MIR /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
+        if ($LASTEXITCODE -ge 8) {
+            throw "robocopy purge failed with exit code $LASTEXITCODE"
+        }
+    } finally {
+        $emptyLongPath = Get-ExtendedLengthPath $emptyDir
+        if ([System.IO.Directory]::Exists($emptyLongPath)) {
+            try {
+                [System.IO.Directory]::Delete($emptyLongPath, $true)
+            } catch {
+                Write-Host "Warning: failed to remove temporary empty directory: $emptyDir"
+            }
+        }
+    }
+
+    try {
+        if ([System.IO.Directory]::Exists($longPath)) {
+            [System.IO.Directory]::Delete($longPath, $true)
+        }
+    } catch {
+        $detail = $_.Exception.Message
+        if ($null -ne $lastError) {
+            $detail = "$detail Previous detail: $($lastError.Exception.Message)"
+        }
+        throw "Failed to remove directory tree: $Path. Detail: $detail"
     }
 }
 
@@ -47,12 +110,121 @@ function Require-Command([string]$Name) {
     return $command
 }
 
+function Get-DirectoryFileStats([string]$Path) {
+    $stats = [pscustomobject]@{
+        Files = [int64]0
+        Bytes = [int64]0
+    }
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return $stats
+    }
+
+    $dirs = New-Object 'System.Collections.Generic.Stack[string]'
+    $dirs.Push((Get-ExtendedLengthPath $Path))
+    while ($dirs.Count -gt 0) {
+        $dir = $dirs.Pop()
+        foreach ($file in [System.IO.Directory]::EnumerateFiles($dir)) {
+            $fileInfo = New-Object System.IO.FileInfo($file)
+            $stats.Files += 1
+            $stats.Bytes += $fileInfo.Length
+        }
+        foreach ($subdir in [System.IO.Directory]::EnumerateDirectories($dir)) {
+            $attributes = [System.IO.File]::GetAttributes($subdir)
+            if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+                $dirs.Push($subdir)
+            }
+        }
+    }
+    return $stats
+}
+
+function Format-ByteSize([int64]$Bytes) {
+    if ($Bytes -ge 1GB) {
+        return "{0:N1} GB" -f ($Bytes / 1GB)
+    }
+    if ($Bytes -ge 1MB) {
+        return "{0:N1} MB" -f ($Bytes / 1MB)
+    }
+    if ($Bytes -ge 1KB) {
+        return "{0:N1} KB" -f ($Bytes / 1KB)
+    }
+    return "$Bytes B"
+}
+
+function Write-CopyProgress([string]$Destination, [object]$SourceStats) {
+    $activity = "Copying Codex app"
+    if ($SourceStats.Bytes -le 0) {
+        Write-Progress -Activity $activity -Status "Copying files..." -PercentComplete 0
+        return
+    }
+
+    try {
+        $destStats = Get-DirectoryFileStats $Destination
+    } catch {
+        Write-Progress -Activity $activity -Status "Copying files..." -PercentComplete 0
+        return
+    }
+    $percent = [math]::Floor(($destStats.Bytes / $SourceStats.Bytes) * 100)
+    $percent = [math]::Max(0, [math]::Min(99, $percent))
+    $status = "{0} / {1}, {2:N0} / {3:N0} files" -f `
+        (Format-ByteSize $destStats.Bytes), `
+        (Format-ByteSize $SourceStats.Bytes), `
+        $destStats.Files, `
+        $SourceStats.Files
+
+    Write-Progress -Activity $activity -Status $status -PercentComplete $percent
+}
+
 function Invoke-Robocopy([string]$Source, [string]$Destination) {
     Require-Command "robocopy" | Out-Null
 
-    & robocopy $Source $Destination /E /NFL /NDL /NJH /NJS /NP | Out-Host
-    if ($LASTEXITCODE -ge 8) {
-        throw "robocopy failed with exit code $LASTEXITCODE"
+    $activity = "Copying Codex app"
+    Write-Progress -Activity $activity -Status "Scanning source files..." -PercentComplete 0
+    try {
+        $sourceStats = Get-DirectoryFileStats $Source
+    } catch {
+        Write-Host "Warning: failed to pre-scan source for copy progress. Copy will continue with an indeterminate progress bar."
+        $sourceStats = [pscustomobject]@{
+            Files = [int64]0
+            Bytes = [int64]0
+        }
+    }
+    Write-Progress `
+        -Activity $activity `
+        -Status ("Copying {0:N0} files ({1}) with robocopy /MT:{2}..." -f $sourceStats.Files, (Format-ByteSize $sourceStats.Bytes), $RobocopyThreads) `
+        -PercentComplete 0
+
+    $copyJob = Start-Job -ScriptBlock {
+        param([string]$SourcePath, [string]$DestinationPath, [int]$Threads)
+        & robocopy $SourcePath $DestinationPath /E /MT:$Threads /NFL /NDL /NJH /NJS /NP | Out-Null
+        $LASTEXITCODE
+    } -ArgumentList $Source, $Destination, $RobocopyThreads
+
+    try {
+        while ($copyJob.State -eq "Running") {
+            Write-CopyProgress $Destination $sourceStats
+            Start-Sleep -Milliseconds 2000
+        }
+
+        $jobState = $copyJob.State
+        $jobOutput = @(Receive-Job -Job $copyJob -Wait -ErrorAction Stop)
+        if ($jobState -eq "Failed") {
+            throw "robocopy job failed."
+        }
+
+        $exitCode = 0
+        if ($jobOutput.Count -gt 0) {
+            $exitCode = [int]$jobOutput[-1]
+        }
+        if ($exitCode -ge 8) {
+            throw "robocopy failed with exit code $exitCode"
+        }
+
+        Write-Progress -Activity $activity -Status "Copy complete." -PercentComplete 100
+    } finally {
+        Write-Progress -Activity $activity -Completed
+        Remove-Job -Job $copyJob -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -100,15 +272,6 @@ function Get-AsarHeaderIntegrityHash([string]$AsarPath) {
     } finally {
         $stream.Dispose()
     }
-}
-
-function Get-EmbeddedAsarIntegrityHash([string]$ExePath) {
-    $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($ExePath))
-    $matches = [regex]::Matches($text, 'resources\\\\app\.asar","alg":"SHA256","value":"([a-f0-9]{64})"')
-    if ($matches.Count -ne 1) {
-        throw "Expected exactly one embedded app.asar integrity hash in Codex.exe; found $($matches.Count)."
-    }
-    return $matches[0].Groups[1].Value
 }
 
 function Stop-ExistingCodexProcesses([string]$InstallLocation, [string]$PatchRoot) {
@@ -209,6 +372,17 @@ function Update-AsarIntegrityHash([string]$ExePath, [string]$OldHash, [string]$N
     Write-Host "Updated ASAR integrity hash in patched Codex.exe ($($offsets.Count) occurrence(s))."
 }
 
+function Get-HashOccurrenceCount([string]$Path, [string]$Hash) {
+    if ($Hash.Length -ne 64) {
+        throw "Unexpected SHA-256 hash length while searching for ASAR integrity."
+    }
+
+    $encoding = [System.Text.Encoding]::ASCII
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $hashBytes = $encoding.GetBytes($Hash.ToLowerInvariant())
+    return (Find-ByteSequenceOffsets $bytes $hashBytes).Count
+}
+
 function Test-JavaScriptSyntax([string]$Path) {
     $node = Get-Command "node" -ErrorAction SilentlyContinue
     if ($null -eq $node) {
@@ -219,6 +393,227 @@ function Test-JavaScriptSyntax([string]$Path) {
     & $node.Source --check $Path
     if ($LASTEXITCODE -ne 0) {
         throw "JavaScript syntax check failed after patching: $Path"
+    }
+}
+
+function Invoke-AsarJavaScriptPatch([string]$AsarPath, [string]$WorkDir) {
+    $node = Require-Command "node"
+    $patcherPath = Join-Path $WorkDir "patch-asar-custom-pets.js"
+    Assert-UnderDirectory $patcherPath $WorkDir
+
+    $patcher = @'
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const { spawnSync } = require("node:child_process");
+
+const asarPath = process.argv[2];
+if (!asarPath) {
+  throw new Error("Usage: node patch-asar-custom-pets.js <app.asar>");
+}
+
+const patterns = [
+  {
+    name: "Codex 26.506 custom pet/avatar loader",
+    old: "let n=We({preferWsl:t,hostConfig:e.hostConfig}),r=await e.platformPath(),i=r.join(n,`pets`),a=r.join(n,`avatars`);",
+    replacement: "let n=We({preferWsl:t,hostConfig:e.hostConfig}),r=await e.platformPath();r.join(n,`pets`).includes(`/`)&&/^[a-zA-Z]:[\\\\/]/.test(n)&&(n=Ue(n));let i=r.join(n,`pets`),a=r.join(n,`avatars`);",
+  },
+  {
+    name: "Codex 26.527 custom pet/avatar loader",
+    old: "let n=Be({preferWsl:t,hostConfig:e.hostConfig}),r=await e.platformPath(),i=r.join(n,`pets`),a=r.join(n,`avatars`);",
+    replacement: "let n=Be({preferWsl:t,hostConfig:e.hostConfig}),r=await e.platformPath();r.join(n,`pets`).includes(`/`)&&/^[a-zA-Z]:[\\\\/]/.test(n)&&(n=ze(n));let i=r.join(n,`pets`),a=r.join(n,`avatars`);",
+  },
+];
+
+function parseAsar(buffer) {
+  const headerSize = buffer.readUInt32LE(4);
+  const headerBuffer = buffer.subarray(8, 8 + headerSize);
+  const headerStringLength = headerBuffer.readUInt32LE(4);
+  const headerJson = headerBuffer.subarray(8, 8 + headerStringLength).toString("utf8");
+  return {
+    header: JSON.parse(headerJson),
+    headerSize,
+    dataStart: 8 + headerSize,
+  };
+}
+
+function walkFiles(node, parts = [], out = []) {
+  const files = node.files ?? {};
+  for (const [name, child] of Object.entries(files)) {
+    const childParts = [...parts, name];
+    if (typeof child.offset === "string" && typeof child.size === "number") {
+      out.push({
+        path: childParts.join("/"),
+        entry: child,
+        offset: Number(child.offset),
+        size: child.size,
+        unpacked: child.unpacked === true,
+      });
+    }
+    if (child.files) {
+      walkFiles(child, childParts, out);
+    }
+  }
+  return out;
+}
+
+function countOccurrences(haystack, needle) {
+  let count = 0;
+  let index = 0;
+  while (index <= haystack.length - needle.length) {
+    const found = haystack.indexOf(needle, index);
+    if (found < 0) {
+      break;
+    }
+    count += 1;
+    index = found + 1;
+  }
+  return count;
+}
+
+function checkJavaScriptSyntax(bytes) {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-asar-patch-"));
+  const tempFile = path.join(tempDir, "bundle.mjs");
+  try {
+    fs.writeFileSync(tempFile, bytes);
+    const result = spawnSync(process.execPath, ["--check", tempFile], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    if (result.status !== 0) {
+      const detail = [result.stdout, result.stderr].filter(Boolean).join("\n").trim();
+      throw new Error(`JavaScript syntax check failed after patching.${detail ? `\n${detail}` : ""}`);
+    }
+  } finally {
+    fs.rmSync(tempDir, { force: true, recursive: true });
+  }
+}
+
+function buildHeaderBuffer(header) {
+  const headerJson = JSON.stringify(header);
+  const headerJsonBuffer = Buffer.from(headerJson, "utf8");
+  const padding = (4 - (headerJsonBuffer.length % 4)) % 4;
+  const headerSize = 8 + headerJsonBuffer.length + padding;
+
+  const sizePickle = Buffer.alloc(8);
+  sizePickle.writeUInt32LE(4, 0);
+  sizePickle.writeUInt32LE(headerSize, 4);
+
+  const headerPickle = Buffer.alloc(headerSize);
+  headerPickle.writeUInt32LE(headerSize - 4, 0);
+  headerPickle.writeUInt32LE(headerJsonBuffer.length, 4);
+  headerJsonBuffer.copy(headerPickle, 8);
+
+  return Buffer.concat([sizePickle, headerPickle]);
+}
+
+function sha256Hex(bytes) {
+  return crypto.createHash("sha256").update(bytes).digest("hex");
+}
+
+function updateEntryIntegrity(entry, bytes) {
+  if (!entry.integrity) {
+    return;
+  }
+  if (entry.integrity.algorithm !== "SHA256") {
+    throw new Error(`Unsupported ASAR file integrity algorithm: ${entry.integrity.algorithm}`);
+  }
+
+  const blockSize = entry.integrity.blockSize || 4194304;
+  const blocks = [];
+  for (let offset = 0; offset < bytes.length; offset += blockSize) {
+    blocks.push(sha256Hex(bytes.subarray(offset, Math.min(offset + blockSize, bytes.length))));
+  }
+
+  entry.integrity.hash = sha256Hex(bytes);
+  entry.integrity.blockSize = blockSize;
+  entry.integrity.blocks = blocks;
+}
+
+function main() {
+  const original = fs.readFileSync(asarPath);
+  const { header, dataStart } = parseAsar(original);
+  const data = original.subarray(dataStart);
+  const files = walkFiles(header);
+  const jsFiles = files.filter((file) => !file.unpacked && file.path.endsWith(".js"));
+  const matches = [];
+
+  for (const file of jsFiles) {
+    const content = data.subarray(file.offset, file.offset + file.size);
+    for (const pattern of patterns) {
+      const oldBytes = Buffer.from(pattern.old, "ascii");
+      const newBytes = Buffer.from(pattern.replacement, "ascii");
+      const oldCount = countOccurrences(content, oldBytes);
+      const newCount = countOccurrences(content, newBytes);
+      if (oldCount > 1 || newCount > 1) {
+        throw new Error(`Expected at most one loader sequence per bundle; found old=${oldCount} new=${newCount} in ${file.path}.`);
+      }
+      if (oldCount === 1 || newCount === 1) {
+        matches.push({
+          file,
+          pattern,
+          alreadyPatched: newCount === 1,
+          oldBytes,
+          newBytes,
+        });
+      }
+    }
+  }
+
+  if (matches.length !== 1) {
+    throw new Error(`Expected exactly one custom pet/avatar loader byte sequence across ASAR JavaScript bundles; found ${matches.length}.`);
+  }
+
+  const match = matches[0];
+  if (match.alreadyPatched) {
+    console.log(`Custom pet/avatar loader is already patched in ${match.file.path}.`);
+    return;
+  }
+
+  const target = match.file;
+  const before = data.subarray(0, target.offset);
+  const targetContent = data.subarray(target.offset, target.offset + target.size);
+  const after = data.subarray(target.offset + target.size);
+  const oldIndex = targetContent.indexOf(match.oldBytes);
+  const patchedContent = Buffer.concat([
+    targetContent.subarray(0, oldIndex),
+    match.newBytes,
+    targetContent.subarray(oldIndex + match.oldBytes.length),
+  ]);
+
+  checkJavaScriptSyntax(patchedContent);
+
+  const delta = patchedContent.length - target.size;
+  target.entry.size = patchedContent.length;
+  updateEntryIntegrity(target.entry, patchedContent);
+  for (const file of files) {
+    if (file.entry !== target.entry && file.offset > target.offset) {
+      file.entry.offset = String(file.offset + delta);
+    }
+  }
+
+  const headerBuffer = buildHeaderBuffer(header);
+  const patchedData = Buffer.concat([before, patchedContent, after]);
+  fs.writeFileSync(asarPath, Buffer.concat([headerBuffer, patchedData]));
+  console.log(`Patched custom pet/avatar loader in ${target.path} using ${match.pattern.name}.`);
+}
+
+try {
+  main();
+} catch (error) {
+  console.error(error && error.stack ? error.stack : String(error));
+  process.exit(1);
+}
+'@
+
+    $encoding = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($patcherPath, $patcher, $encoding)
+
+    Write-Host "Patching copied app.asar without extracting full ASAR..."
+    & $node.Source $patcherPath $AsarPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "ASAR JavaScript patch failed with exit code $LASTEXITCODE"
     }
 }
 
@@ -299,7 +694,7 @@ if ($Restore) {
     return
 }
 
-Require-Command "npx" | Out-Null
+Require-Command "node" | Out-Null
 
 New-Item -ItemType Directory -Path $packagePatchRoot -Force | Out-Null
 Remove-DirectoryIfPresent $patchedApp $packagePatchRoot
@@ -320,55 +715,26 @@ if (-not (Test-Path -LiteralPath $copiedExe)) {
 }
 
 $originalAsarHash = Get-AsarHeaderIntegrityHash $asarPath
-$embeddedAsarHash = Get-EmbeddedAsarIntegrityHash $copiedExe
-if ($embeddedAsarHash -ne $originalAsarHash) {
-    throw "Copied Codex.exe ASAR integrity hash ($embeddedAsarHash) does not match copied app.asar header hash ($originalAsarHash)."
-}
-
-Write-Host "Extracting copied app.asar..."
-New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
-& npx --yes '@electron/asar' extract $asarPath $extractDir
-if ($LASTEXITCODE -ne 0) {
-    throw "ASAR extract failed with exit code $LASTEXITCODE"
-}
-
-$bundle = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter "workspace-root-drop-handler-*.js" |
-    Select-Object -First 1
-if ($null -eq $bundle) {
-    throw "workspace-root-drop-handler bundle not found in extracted ASAR."
-}
-
-$old = 'let n=We({preferWsl:t,hostConfig:e.hostConfig}),r=await e.platformPath(),i=r.join(n,`pets`),a=r.join(n,`avatars`);'
-$new = 'let n=We({preferWsl:t,hostConfig:e.hostConfig}),r=await e.platformPath();r.join(n,`pets`).includes(`/`)&&/^[a-zA-Z]:[\\/]/.test(n)&&(n=Ue(n));let i=r.join(n,`pets`),a=r.join(n,`avatars`);'
-
-$encoding = [System.Text.Encoding]::ASCII
-$oldBytes = $encoding.GetBytes($old)
-$newBytes = $encoding.GetBytes($new)
-$bundleBytes = [System.IO.File]::ReadAllBytes($bundle.FullName)
-if ((Find-ByteSequenceOffsets $bundleBytes $newBytes).Count -eq 1) {
-    Write-Host "Custom pet/avatar loader is already patched."
-} elseif ((Find-ByteSequenceOffsets $bundleBytes $oldBytes).Count -eq 1) {
-    Write-Host "Patching custom pet/avatar loader..."
-    [System.IO.File]::WriteAllBytes($bundle.FullName, (Replace-ByteSequence $bundleBytes $oldBytes $newBytes))
+$embeddedAsarHashOccurrenceCount = Get-HashOccurrenceCount $copiedExe $originalAsarHash
+if ($embeddedAsarHashOccurrenceCount -gt 0) {
+    Write-Host "Found embedded ASAR integrity hash in copied Codex.exe ($embeddedAsarHashOccurrenceCount occurrence(s))."
 } else {
-    throw "Expected custom pet/avatar loader code not found. Codex bundle shape may have changed."
+    Write-Host "No embedded ASAR integrity hash found in copied Codex.exe; this Codex build appears not to store app.asar integrity in the executable."
 }
-Test-JavaScriptSyntax $bundle.FullName
 
 Copy-Item -LiteralPath $asarPath -Destination "$asarPath.bak" -Force
-
-Write-Host "Repacking copied app.asar..."
-& npx --yes '@electron/asar' pack $extractDir $asarPath
-if ($LASTEXITCODE -ne 0) {
-    throw "ASAR pack failed with exit code $LASTEXITCODE"
-}
+Invoke-AsarJavaScriptPatch $asarPath $packagePatchRoot
 
 $patchedAsarHash = Get-AsarHeaderIntegrityHash $asarPath
-Update-AsarIntegrityHash $copiedExe $embeddedAsarHash $patchedAsarHash
+if ($embeddedAsarHashOccurrenceCount -gt 0) {
+    Update-AsarIntegrityHash $copiedExe $originalAsarHash $patchedAsarHash
 
-$updatedAsarHash = Get-EmbeddedAsarIntegrityHash $copiedExe
-if ($updatedAsarHash -ne $patchedAsarHash) {
-    throw "Patched Codex.exe ASAR integrity hash was not updated correctly."
+    $updatedAsarHashOccurrenceCount = Get-HashOccurrenceCount $copiedExe $patchedAsarHash
+    if ($updatedAsarHashOccurrenceCount -lt $embeddedAsarHashOccurrenceCount) {
+        throw "Patched Codex.exe ASAR integrity hash was not updated correctly."
+    }
+} else {
+    Write-Host "Skipping ASAR integrity update because the copied Codex.exe did not contain the original app.asar header hash."
 }
 
 New-CodexShortcut $shortcutFullPath $patchedApp
